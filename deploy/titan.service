@@ -1,0 +1,37 @@
+# Real 24/7 operation. Install on the EC2 instance:
+#
+#   sudo cp deploy/titan.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now titan
+#   systemctl status titan
+#   journalctl -u titan -f
+#
+# `screen` keeps a process alive while you are logged out. It does NOT
+# survive a reboot, a crash, or the OOM killer, so the original claim of
+# 24/7 uptime depended on the instance never restarting. systemd restarts
+# the service on failure and starts it again at boot.
+
+[Unit]
+Description=Titan price monitor
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/home/ubuntu/Titan-Financial-Data-Engine
+ExecStart=/usr/bin/python3 main.py
+Restart=always
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+# Modest hardening: the service needs its own directory and the network,
+# nothing else.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/home/ubuntu/Titan-Financial-Data-Engine
+
+[Install]
+WantedBy=multi-user.target

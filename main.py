@@ -1,75 +1,57 @@
-import requests
-import time
-import csv
-import os
-from datetime import datetime
-from collections import deque
+"""Entry point.  python3 main.py --help"""
+import argparse
+import logging
+import sys
 
-# --- CONFIGURATION
-PAIR = 'BTC-USD'
-URL = f'https://api.coinbase.com/v2/prices/{PAIR}/spot'
-POLL_INTERVAL = 10  # Check every 10 seconds
-CSV_FILE = 'titan_data.csv'
-THRESHOLD = 0.0005  # 0.05% deviation triggers an alert (Sensitive for testing)
+from titan import Config, CsvSink, Engine, PriceClient, RollingZScoreDetector
 
-# --- MEMORY
-# We keep the last 10 prices to understand what is "normal"
-price_history = deque(maxlen=10)
 
-def init_csv():
-    """Create the database file if it doesn't exist."""
-    if not os.path.exists(CSV_FILE):
-        with open(CSV_FILE, 'w', newline='') as f:
-            writer = csv.writer(f)
-            writer.writerow(['timestamp', 'pair', 'price', 'status', 'deviation'])
-        print(f"--- [SYSTEM] Created Data Store: {CSV_FILE} ---")
+def build_parser():
+    p = argparse.ArgumentParser(description="Titan price monitor")
+    p.add_argument("--pair", help="trading pair, e.g. BTC-USD")
+    p.add_argument("--interval", type=float, help="seconds between polls")
+    p.add_argument("--window", type=int, help="prices in the rolling window")
+    p.add_argument("--z", type=float, dest="z_threshold",
+                   help="standard deviations that count as anomalous")
+    p.add_argument("--csv", dest="csv_path", help="output CSV path")
+    p.add_argument("--max-polls", type=int,
+                   help="stop after this many polls (useful for a smoke test)")
+    p.add_argument("-v", "--verbose", action="store_true")
+    return p
 
-def log_data(timestamp, price, status, deviation):
-    """Save data to the drive (Persistence)."""
-    with open(CSV_FILE, 'a', newline='') as f:
-        writer = csv.writer(f)
-        writer.writerow([timestamp, PAIR, price, status, deviation])
 
-def detect_anomaly(current_price):
-    """Decide if the current price is 'weird'."""
-    if len(price_history) < 5:
-        return False, 0.0 # Not enough data yet
-    
-    avg_price = sum(price_history) / len(price_history)
-    deviation = abs((current_price - avg_price) / avg_price)
-    
-    # If deviation is bigger than our threshold, it's an anomaly
-    return deviation > THRESHOLD, deviation
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.INFO,
+        format="%(asctime)s %(levelname)-7s %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
 
-def get_price():
-    try:
-        r = requests.get(URL)
-        return float(r.json()['data']['amount'])
-    except Exception as e:
-        print(f"--- [ERROR] API Failed: {e} ---")
-        return None
+    base = Config.from_env()
+    config = Config(
+        pair=args.pair or base.pair,
+        poll_interval=args.interval or base.poll_interval,
+        window=args.window or base.window,
+        z_threshold=args.z_threshold or base.z_threshold,
+        min_samples=base.min_samples,
+        request_timeout=base.request_timeout,
+        max_retries=base.max_retries,
+        csv_path=args.csv_path or base.csv_path,
+    )
 
-# --- MAIN LOOP 
+    client = PriceClient(config.url, timeout=config.request_timeout,
+                         max_retries=config.max_retries,
+                         backoff_base=config.backoff_base,
+                         backoff_cap=config.backoff_cap)
+    detector = RollingZScoreDetector(config.window, config.z_threshold,
+                                     config.min_samples)
+    with CsvSink(config.csv_path) as sink:
+        engine = Engine(config, client, detector, sink)
+        engine.install_signal_handlers()
+        engine.run(max_polls=args.max_polls)
+    return 0
+
+
 if __name__ == "__main__":
-    init_csv()
-    print(f"--- TITAN ENGINE ONLINE. MONITORING {PAIR}... ---")
-    
-    while True:
-        timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        price = get_price()
-        
-        if price:
-    
-            is_anomaly, dev = detect_anomaly(price)
-            status = "ANOMALY" if is_anomaly else "NORMAL"
-            
-          
-            if is_anomaly:
-                print(f"[{timestamp}] 🚨 ALERT! ${price} (Dev: {dev*100:.4f}%)")
-            else:
-                print(f"[{timestamp}] {PAIR}: ${price} | Status: {status}")
-
-            log_data(timestamp, price, status, dev)
-            price_history.append(price)
-            
-        time.sleep(POLL_INTERVAL)
+    sys.exit(main())
