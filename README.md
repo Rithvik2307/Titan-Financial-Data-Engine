@@ -1,74 +1,101 @@
-# Titan: My AWS Data Engine 
+# Titan
 
-I built Titan because I wanted a way to track Bitcoin volatility 24/7 without having to keep my laptop open or a terminal window active all day. It’s a Python-based engine that lives on the cloud, watches the Coinbase API and flags price swings that look out of the ordinary.
+A small price monitor for the Coinbase spot API: polls on a fixed schedule,
+flags statistically unusual moves, and writes every observation to CSV.
 
-### The Setup
-The project is hosted on an **AWS EC2 (Ubuntu)** instance. Since I didn't want the script to die every time I closed my MacBook, I’m using a Linux tool called `screen`. This lets the engine run in the background 24/7, even while I'm away or my computer is off.
+Version 2 exists because version 1 claimed things it did not do. This README
+says what the code does and what it does not.
 
-### System Architecture
-```mermaid
-graph LR
-    A[Coinbase API] -- JSON Data --> B(Python Script)
-    B -- "Rolling Window (Deque)" --> C{Anomaly Check}
-    C -- "No" --> D[Log Normal Status]
-    C -- "Yes (>0.05%)" --> E[🚨 TRIGGER ALERT]
-    subgraph AWS EC2 Instance
-    B
-    C
-    D
-    E
-    F[(titan_data.csv)]
-    end
-    E --> F
-    D --> F
+## What was wrong with version 1
+
+I wrote on my resume that Titan was a "fault-tolerant pipeline" with
+"statistical anomaly detection." Reading my own code, neither was true.
+
+| Claim | Reality in v1 | Fixed in v2 |
+| :--- | :--- | :--- |
+| Fault tolerant | `requests.get(URL)` with **no timeout**. A hung connection blocks forever; the engine stops polling and prints nothing. No retries. | Timeout on every request, 4 attempts with exponential backoff and jitter |
+| 24/7 uptime | `screen`, which does not survive a reboot, a crash, or the OOM killer | A systemd unit with `Restart=always` and start at boot |
+| Statistical anomaly detection | A fixed 0.05% deviation from a 10-point mean. Not a statistical test: it means something different in a calm market than a volatile one | Rolling z-score against a 30-point window, alerting at \|z\| >= 3 |
+| — | No tests | 27 tests, none touching the network |
+| — | README said to change `THRESHOLD = 0.05` to `2.0`; the code actually read `0.0005`, so following the instructions gave a 200% threshold | Thresholds are CLI flags, and the README is accurate |
+| — | `requirements.txt` listed pandas and python-dotenv, neither imported | Only what is used |
+
+A no-timeout HTTP call is the most common way a Python service dies quietly:
+the process stays up, the logs stop, and nothing reports an error.
+
+## How detection works
+
+A fixed percentage threshold answers "did the price move by more than X?"
+That is not the interesting question, because X% is routine in a volatile
+hour and unheard of in a calm one.
+
+Titan asks "is this move unusual **for current conditions**?" It keeps a
+rolling window of the last 30 prices, computes their mean and sample
+standard deviation, and reports the z-score of the newest price:
+
+```latex
+z = \frac{p_t - \mu_{t-1}}{\sigma_{t-1}}
 ```
 
-### What it actually does
-* **Constant Monitoring:** It pings Coinbase every 10 seconds for the latest BTC-USD price.
-* **Calculating "Normal":** Instead of just looking at the current price, it keeps a rolling average of the last 10 data points (using a `deque`) to understand the current trend.
-* **Alerting on Volatility:** If a price moves more than 0.05% away from that rolling average, it triggers a `🚨ALERT` in the logs.
-* **Logging:** Everything is saved to a local `titan_data.csv` on the server so I can go back and look at the market movement over long periods.
+A price is flagged when |z| >= 3, meaning it sits at least three standard
+deviations from the recent mean.
 
-### Real-World Deployment
-This isn't just running locally. Here is a shot of the engine active on my AWS instance. You can see my name in the console and the alerts it caught while I was away:
+**The current price is judged before it joins the window.** This matters: if
+it were added first it would pull the mean toward itself and shrink its own
+z-score, which is exactly how a naive implementation misses the large moves
+it was built to catch. `test_a_price_cannot_hide_its_own_spike` pins that
+behaviour.
 
+## Running it
 
-![Image 2-3-26 at 12 26 AM](https://github.com/user-attachments/assets/188f7d46-909d-41f9-add0-889124959ee2)
+```bash
+pip install -r requirements.txt
+python3 main.py                       # defaults: BTC-USD, 10s, window 30, |z|>=3
+python3 main.py --pair ETH-USD --z 2.5 --interval 5
+python3 main.py --max-polls 3 -v      # a quick smoke test
+python3 -m pytest                     # 27 tests, no network needed
+```
 
-## Configuration & Sensitivity
+Every setting is also an environment variable, `TITAN_PAIR`, `TITAN_Z_THRESHOLD`
+and so on, which is how the systemd unit configures it.
 
-**Current Threshold:** `0.05%` (High Sensitivity)
+## Deploying
 
-I set the alert threshold to **0.05%** intentionally. While this creates a lot of "noise" compared to a production trading bot, it serves two specific goals for this project:
+```bash
+sudo cp deploy/titan.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now titan
+journalctl -u titan -f
+```
 
-1.  **Stress-Testing:** It forces the system to process and log data constantly, proving the AWS pipeline can handle high-throughput without lagging.
-2.  **Micro-movements:** It captures granular price jitters that usually get filtered out, allowing me to visualize the volatility logic in real-time.
+## Design notes
 
-### How to Change It
-To switch to a realistic production setting (fewer alerts):
-1.  Open `main.py`.
-2.  Change `THRESHOLD = 0.05` (Line 13) to `2.0` (2%) or higher.
+- **No drift.** v1 called `sleep(10)` after each cycle, so every poll took ten
+  seconds plus the request time and the schedule slid by minutes over a day.
+  v2 computes each deadline from a fixed origin.
+- **Clean shutdown.** SIGINT and SIGTERM finish the current row, close the
+  file and exit. SIGTERM is what systemd sends on stop and reboot.
+- **Dependency injection.** The HTTP transport, the sleep function and the
+  clock are all injectable, which is why the tests run in 0.04 seconds and
+  never touch the network.
+- **Flush per row.** One row per ten seconds makes flushing free, and a killed
+  process then loses nothing.
 
-## How to Run Locally
-If you want to run this engine on your own machine:
+## Layout
 
-1. **Clone the repository**
-   ```bash
-   git clone [https://github.com/Rithvik2307/Titan-Financial-Data-Engine.git](https://github.com/Rithvik2307/Titan-Financial-Data-Engine.git)
-   cd Titan-Financial-Data-Engine
-   ```
+| Path | Purpose |
+| :--- | :--- |
+| `titan/config.py` | Settings, with environment overrides |
+| `titan/client.py` | HTTP with timeout, retries, backoff and validation |
+| `titan/detector.py` | Rolling z-score detector |
+| `titan/storage.py` | Append-only CSV sink |
+| `titan/engine.py` | Poll loop, drift-free scheduling, signal handling |
+| `main.py` | CLI entry point |
+| `deploy/titan.service` | systemd unit |
+| `tests/` | 27 tests |
 
-2. **Install Dependencies**
-   ```bash
-   pip install -r requirements.txt
-   ```
+## What this is not
 
-3. **Run the Engine**
-   ```bash
-   python main.py
-   ```
-   
-### What's in this Repo
-* `main.py`: The production version of the engine with the anomaly logic.
-* `titan_v1.py`: My first "proof of concept" script used for initial connectivity tests.
-* `.gitignore`: Set up to keep my AWS `.pem` keys and data logs off the public internet.
+A trading system. There is no order execution, no backtesting and no claim
+that z-score alerts predict anything. It is a monitoring service, and it is
+built to be a correct one.
